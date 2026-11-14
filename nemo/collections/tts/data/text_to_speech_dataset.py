@@ -172,9 +172,16 @@ def tarred_text_to_speech_collate_fn(
     token_len_list = []
     text_list = []
 
+    context_text_token_list = []
+    context_text_len_list = []
+
     for example in batch:
         token_list.append(example["tokens"])
         token_len_list.append(example["text_lens"])
+
+        if "context_text_tokens" in example:
+            context_text_token_list.append(example["context_text_tokens"])
+            context_text_len_list.append(example["context_text_lens"])
 
         text_list.append(example["text"])
 
@@ -188,6 +195,13 @@ def tarred_text_to_speech_collate_fn(
         batch_tokens = stack_tensors(token_list, max_lens=[token_max_len], pad_value=text_pad_value)
         batch_dict["text"] = batch_tokens
         batch_dict["text_lens"] = batch_token_len
+
+    if len(context_text_token_list) > 0:
+        batch_context_text_len = torch.IntTensor(context_text_len_list)
+        context_max_len = int(batch_context_text_len.max().item())
+        batch_context_tokens = stack_tensors(context_text_token_list, max_lens=[context_max_len], pad_value=text_pad_value)
+        batch_dict["context_text"] = batch_context_tokens
+        batch_dict["context_text_lens"] = batch_context_text_len
 
     for feature_reader in feature_readers:
         feature_dict = feature_reader.collate_fn(batch)
@@ -484,15 +498,22 @@ class TarredTextToSpeechDataset(IterableDataset):
             "duration": data["duration"],
         }
 
-        if self.text_tokenizer:
-            text = data["text"]
-            #text = dropout_pc(text=text, dropout_rate=self.pc_dropout_rate)
-            text_tokens = self.text_tokenizer(text)
-            text_tokens = torch.tensor(text_tokens, dtype=torch.int32)
-            text_len = text_tokens.shape[0]
-            example["text"] = text
-            example["tokens"] = text_tokens
-            example["text_lens"] = text_len
+        text = data["text"]
+        #text = dropout_pc(text=text, dropout_rate=self.pc_dropout_rate)
+        text_tokens = self.text_tokenizer(text)
+        text_tokens = torch.tensor(text_tokens, dtype=torch.int32)
+        text_len = text_tokens.shape[0]
+        example["text"] = text
+        example["tokens"] = text_tokens
+        example["text_lens"] = text_len
+
+        context_text = data["context_audio_text"]
+        context_text_tokens = self.text_tokenizer(context_text)
+        context_text_tokens = torch.tensor(context_text_tokens, dtype=torch.int32)
+        context_text_len = context_text_tokens.shape[0]
+        example["context_audio_text"] = context_text
+        example["context_text_tokens"] = context_text_tokens
+        example["context_text_lens"] = context_text_len
 
         for feature_reader in self.feature_readers:
             feature_bytes = inputs[feature_reader.feature_name]
