@@ -4,7 +4,7 @@
 
 name: DiscreteSpeech
 
-batch_size: 750
+batch_size: 550
 
 max_epochs: ???
 
@@ -52,6 +52,10 @@ train_feature_readers:
     _target_: nemo.collections.tts.parts.preprocessing.features.AudioCodecFeatureReader
     feature_name: "audio_tokens"
     feature_len_field: "audio_token_lens"
+  context_codec:
+    _target_: nemo.collections.tts.parts.preprocessing.features.AudioCodecFeatureReader
+    feature_name: "context_tokens"
+    feature_len_field: "context_token_lens"
 
 context_emb_dim: 512
 aligner_context_emb_dim: 256
@@ -91,9 +95,9 @@ model:
     _target_: nemo.collections.common.tokenizers.text_to_speech.tts_tokenizers.IPATokenizer
     punct: true
     apostrophe: true
-    pad_with_space: false
+    pad_with_space: true
     skip_oov: false
-    add_boundaries: true
+    add_boundaries: false
     non_default_punct_list: [
       ',', '.', '!', '?', '-',
       ':', ';', '/', '"', '(',
@@ -116,9 +120,8 @@ model:
         dataset_meta: ${train_ds_meta}
         feature_readers: ${train_feature_readers}
         batch_duration: ${batch_size}
-        min_duration: 2.0
+        min_duration: 1.0
         max_duration: 20.1
-        min_words: 2
 
     dataloader_params:
       batch_size: 1
@@ -134,7 +137,6 @@ model:
         feature_readers: ${feature_readers}
         min_duration: 3.0
         max_duration: 20.1
-        min_words: 2
 
     dataloader_params:
       batch_size: 8
@@ -162,8 +164,8 @@ model:
         duration_weight: 1.0
         duration_topk: 2
         duration_temperature: 0.5
-        silence_pad_start: 3
-        silence_pad_end: 3
+        silence_pad_start: null
+        silence_pad_end: 5
 
     dataset:
       dataset_type: default
@@ -204,7 +206,7 @@ model:
 
   text_encoder:
     _target_: nemo.collections.tts.modules.discrete_speech_modules.TextEncoder
-    llm_mask_max: 0.5
+    llm_mask_max: 1.0
     d_model: ${text_hidden_dim}
     d_context: ${context_emb_dim}
     transformer:
@@ -306,7 +308,7 @@ model:
 
   optim:
     name: adamw
-    lr: 4e-5
+    lr: 3e-5
 
     sched:
       name: ExponentialLR

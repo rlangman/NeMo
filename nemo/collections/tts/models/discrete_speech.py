@@ -25,7 +25,6 @@ from hydra.utils import instantiate
 from lightning.pytorch import Trainer
 from omegaconf import DictConfig
 
-from huggingface_hub import login
 from transformers import AutoConfig, AutoProcessor
 from transformers.models.t5gemma2.modeling_t5gemma2 import T5Gemma2TextEncoder
 
@@ -216,7 +215,8 @@ class DiscreteSpeechModel(ModelPT):
         token_tensor = torch.tensor(text_tokens).unsqueeze_(0).long().to(self.device)
         return token_tensor
 
-    def get_llm_emb(self, text_list):
+    def get_llm_emb(self, text_list, text_len):
+        """Return embeddings padded to max(text_len), with each example cropped or zero-padded to its length."""
         inputs = self.llm_tokenizer(
             text=text_list,
             padding=True,
@@ -253,129 +253,40 @@ class DiscreteSpeechModel(ModelPT):
                     durs.append(dur)
 
             # Include EOS duration
-            durs.append(1)
+            #durs.append(1)
+            eos_dur = text_len[i] - sum(durs)
+            durs.append(eos_dur)
+
             max_len = max(max_len, len(durs))
             durs = torch.IntTensor(durs)
             llm_dur_list.append(durs)
 
         llm_durs = stack_tensors(tensors=llm_dur_list, max_lens=[max_len]).to(llm_emb.device)
 
-        llm_emb = torch.nn.functional.pad(llm_emb, (0, 0, 0, 1)) # Add EOS
+        llm_emb = torch.nn.functional.pad(llm_emb, (0, 0, 0, 1))  # Add EOS
         llm_emb, _ = regulate_len(llm_durs, llm_emb, pace=1.0)
 
         return llm_emb
 
-    def _sample_lens(self, batch_size, audio_lens, random_sample, max_len=None):
-        if max_len is None:
-            max_len = self.context_max_len
-
-        # [B]
-        max_lens = torch.clamp_max(audio_lens, max=max_len)
-        min_lens = torch.clamp_max(max_lens, max=self.context_min_len)
-
-        sample_len_list = []
-        for i in range(batch_size):
-            if random_sample:
-                # Sample between minimum and maximum sample size
-                sample_len = torch.randint(low=min_lens[i], high=max_lens[i] + 1, size=[]).item()
-            else:
-                # Use maximum sample size
-                sample_len = max_lens[i].item()
-
-            sample_len_list.append(sample_len)
-
-        sample_lens = torch.tensor(sample_len_list, device=audio_lens.device)
-        return sample_lens
-
-    def _find_space_endings(self, text, durs, max_audio_len):
-        # [B, T_text]
-        cum_ends = torch.cumsum(durs, dim=1).long()
-        space_ends = torch.where(text == self.space_token, cum_ends, torch.zeros_like(cum_ends))
-        space_ends_invert = torch.where(text == self.space_token, cum_ends, max_audio_len * torch.ones_like(cum_ends))
-        # [B, 1]
-        if self.pad_with_space:
-            min_space = space_ends_invert.topk(k=2, dim=1, largest=False).values[:, 1:2]
-            max_space = space_ends.topk(k=2, dim=1).values[:, 1:2]
-        else:
-            min_space = space_ends_invert.topk(k=1, dim=1, largest=False).values[:, :1]
-            max_space = space_ends.topk(k=1, dim=1).values[:, :1]
-
-        return space_ends, min_space, max_space
-
-    def _slice_context_information(
-        self,
-        text,
-        llm_emb,
-        durs,
-        audio_tokens,
-        audio_codes,
-        batch_size,
-        context_starts,
-        context_ends,
-        context_lens,
-        text_starts,
-        text_ends,
-        target_text_lens,
-        audio_starts,
-        audio_ends,
-        target_audio_lens,
-    ):
-        context_list = []
-        target_text_list = []
-        target_llm_emb_list = []
-        target_dur_list = []
-        target_audio_token_list = []
-        target_audio_code_list = []
-        for i in range(batch_size):
-            context_start_i = context_starts[i].item()
-            context_end_i = context_ends[i].item()
-            context_len_i = context_lens[i].item()
-            text_start_i = text_starts[i].item()
-            text_end_i = text_ends[i].item()
-            audio_start_i = audio_starts[i].item()
-            audio_end_i = audio_ends[i].item()
-
-            context_i = audio_codes[i, :, context_start_i:context_end_i]
-            #if context_i.shape[1] < self.context_max_len:
-            #    num_repeats = int(math.ceil(self.context_max_len / context_len_i))
-            #    context_i = torch.tile(context_i, dims=(1, num_repeats))
-            #    context_i = context_i[:, : self.context_max_len]
-
-            text_i = text[i, text_start_i:text_end_i]
-            llm_emb_i = llm_emb[i, :, text_start_i:text_end_i]
-            dur_i = durs[i, text_start_i:text_end_i]
-
-            audio_tokens_i = audio_tokens[i, :, audio_start_i:audio_end_i]
-            audio_codes_i = audio_codes[i, :, audio_start_i:audio_end_i]
-
-            context_list.append(context_i)
-            target_text_list.append(text_i)
-            target_llm_emb_list.append(llm_emb_i)
-            target_dur_list.append(dur_i)
-            target_audio_token_list.append(audio_tokens_i)
-            target_audio_code_list.append(audio_codes_i)
-
-        context_codes = stack_tensors(tensors=context_list, max_lens=[self.context_max_len]).to(audio_codes.device)
-        context_output_lens = self.context_max_len * torch.ones_like(context_lens)
-
-        max_text_len = target_text_lens.max().item()
-        target_text = stack_tensors(tensors=target_text_list, max_lens=[max_text_len]).to(audio_codes.device)
-        target_llm_emb = stack_tensors(tensors=target_llm_emb_list, max_lens=[max_text_len]).to(audio_codes.device)
-        target_durs = stack_tensors(tensors=target_dur_list, max_lens=[max_text_len]).to(audio_codes.device)
-
-        max_audio_len = target_audio_lens.max().item()
-        target_audio_tokens = stack_tensors(tensors=target_audio_token_list, max_lens=[max_audio_len]).to(
-            audio_codes.device
-        )
-        target_audio_codes = stack_tensors(tensors=target_audio_code_list, max_lens=[max_audio_len]).to(
-            audio_codes.device
-        )
-
-        return context_codes, context_output_lens, target_text, target_llm_emb, target_durs, target_audio_tokens, target_audio_codes
-
     def get_context(self, audio_tokens, audio_len):
-        context_tokens = audio_tokens[:, :, :self.context_max_len]
-        context_len = torch.clamp_max(input=audio_len, max=self.context_max_len)
+        if self.training:
+            # Select random context length for each batch element
+            rand_lens = self.context_min_len + (self.context_max_len - self.context_min_len + 1) * torch.rand(audio_len.shape, device=audio_len.device)
+            rand_lens = rand_lens.long()
+            context_len = torch.minimum(rand_lens, audio_len)
+            max_starts = torch.clamp_min(audio_len - rand_lens, min=0)
+            rand_starts = (max_starts + 1) * torch.rand(audio_len.shape, device=audio_len.device)
+            rand_starts = rand_starts.long()
+            rand_starts = torch.minimum(rand_starts, max_starts)
+            context_token_list = []
+            for i in range(audio_tokens.shape[0]):
+                context_tokens_i = audio_tokens[i, :, rand_starts[i]:rand_starts[i] + context_len[i]]
+                context_token_list.append(context_tokens_i)
+            context_max_len = torch.max(context_len).cpu().numpy().item()
+            context_tokens = stack_tensors(tensors=context_token_list, max_lens=[context_max_len])
+        else:
+            context_tokens = audio_tokens[:, :, : self.context_max_len]
+            context_len = torch.clamp_max(input=audio_len, max=self.context_max_len)
         context_tokens_rearrange = rearrange(context_tokens, 'B C T -> C B T')
         # [batch_size, code_dim, audio_token_len]
         context_codes = self.vector_quantizer.decode(indices=context_tokens_rearrange, input_len=context_len)
@@ -385,196 +296,6 @@ class DiscreteSpeechModel(ModelPT):
         )
         return context_emb
 
-    def sample_context_audio_start(
-        self, audio_tokens, audio_codes, audio_lens, text, durs, text_lens, llm_emb, random_sample, max_len=None
-    ):
-        batch_size = audio_codes.shape[0]
-        max_audio_len = audio_tokens.shape[2]
-        # [B, 1]
-        context_ends = self._sample_lens(
-            batch_size=batch_size, audio_lens=audio_lens, random_sample=random_sample, max_len=max_len
-        )
-        context_ends = rearrange(context_ends, 'B -> B 1')
-        space_ends, min_space, max_space = self._find_space_endings(text=text, durs=durs, max_audio_len=max_audio_len)
-
-        # [B, T]
-        valid_space = torch.logical_and(space_ends >= min_space, space_ends <= max_space)
-        valid_space = torch.logical_and(valid_space, space_ends <= context_ends)
-        valid_space = torch.logical_or(valid_space, space_ends == min_space)
-        space_ends = torch.where(valid_space, space_ends, torch.zeros_like(space_ends))
-
-        # [B]
-        context_end_topk = space_ends.topk(k=1, dim=1)
-        context_lens = context_end_topk.values[:, 0]
-        target_audio_lens = audio_lens - context_lens
-
-        target_text_starts = context_end_topk.indices[:, 0] + torch.tensor(1)
-        target_text_lens = text_lens - target_text_starts
-
-        audio_starts = context_lens
-        target_audio_lens = torch.maximum(target_audio_lens, target_text_lens)
-
-        zero_starts = torch.zeros(batch_size, dtype=torch.int32)
-        context_codes, context_lens, target_text, target_llm_emb, target_durs, target_audio_tokens, target_audio_codes = (
-            self._slice_context_information(
-                text=text,
-                llm_emb=llm_emb,
-                durs=durs,
-                audio_tokens=audio_tokens,
-                audio_codes=audio_codes,
-                batch_size=batch_size,
-                context_starts=zero_starts,
-                context_ends=context_lens,
-                context_lens=context_lens,
-                text_starts=target_text_starts,
-                text_ends=text_lens,
-                target_text_lens=target_text_lens,
-                audio_starts=audio_starts,
-                audio_ends=audio_lens,
-                target_audio_lens=target_audio_lens,
-            )
-        )
-
-        return (
-            target_text,
-            target_llm_emb,
-            target_durs,
-            target_text_lens,
-            target_audio_tokens,
-            target_audio_codes,
-            target_audio_lens,
-            context_codes,
-            context_lens,
-        )
-
-    def sample_context_audio_end(self, audio_tokens, audio_codes, audio_lens, text, durs, llm_emb):
-        batch_size = audio_codes.shape[0]
-        max_audio_len = audio_tokens.shape[2]
-        # [B, 1]
-        context_rand_lens = self._sample_lens(batch_size=batch_size, audio_lens=audio_lens, random_sample=True)
-        context_starts = audio_lens - context_rand_lens
-        context_starts = rearrange(context_starts, 'B -> B 1')
-        space_ends, min_space, max_space = self._find_space_endings(text=text, durs=durs, max_audio_len=max_audio_len)
-
-        # [B, T]
-        valid_space = torch.logical_and(space_ends >= min_space, space_ends <= max_space)
-        valid_space = torch.logical_and(valid_space, space_ends >= context_starts)
-        valid_space = torch.logical_or(valid_space, space_ends == max_space)
-        space_ends = torch.where(valid_space, space_ends, max_audio_len * torch.ones_like(space_ends))
-
-        # [B]
-        context_start_topk = space_ends.topk(k=1, dim=1, largest=False)
-        target_audio_lens = context_start_topk.values[:, 0]
-        context_lens = audio_lens - target_audio_lens
-        target_text_lens = context_start_topk.indices[:, 0] + torch.tensor(1)
-
-        target_audio_lens = torch.maximum(target_audio_lens, target_text_lens)
-
-        zero_starts = torch.zeros(batch_size, dtype=torch.int32)
-        context_codes, context_lens, target_text, target_llm_emb, target_durs, target_audio_tokens, target_audio_codes = (
-            self._slice_context_information(
-                text=text,
-                llm_emb=llm_emb,
-                durs=durs,
-                audio_tokens=audio_tokens,
-                audio_codes=audio_codes,
-                batch_size=batch_size,
-                context_starts=context_starts,
-                context_ends=audio_lens,
-                context_lens=context_lens,
-                text_starts=zero_starts,
-                text_ends=target_text_lens,
-                target_text_lens=target_text_lens,
-                audio_starts=zero_starts,
-                audio_ends=target_audio_lens,
-                target_audio_lens=target_audio_lens,
-            )
-        )
-
-        return (
-            target_text,
-            target_llm_emb,
-            target_durs,
-            target_text_lens,
-            target_audio_tokens,
-            target_audio_codes,
-            target_audio_lens,
-            context_codes,
-            context_lens,
-        )
-
-    def _concat_tensors(self, inputs1, inputs2, pad_value=0.0):
-        len1 = inputs1.shape[-1]
-        len2 = inputs2.shape[-1]
-        padding1 = max(len2 - len1, 0)
-        padding2 = max(len1 - len2, 0)
-        out1 = torch.nn.functional.pad(inputs1, pad=[0, padding1], value=pad_value)
-        out2 = torch.nn.functional.pad(inputs2, pad=[0, padding2], value=pad_value)
-        out = torch.cat([out1, out2], dim=0)
-        return out
-
-    def sample_context_audio_batch(self, audio_tokens, audio_codes, audio_lens, text, text_lens, durs, llm_emb):
-        half_batch_size = audio_tokens.shape[0] // 2
-        (
-            text_sample1,
-            llm_emb_sample1,
-            dur_sample1,
-            text_sample_lens1,
-            audio_token_sample1,
-            audio_codes_sample1,
-            audio_token_sample_lens1,
-            context_codes1,
-            context_lens1,
-        ) = self.sample_context_audio_start(
-            audio_tokens=audio_tokens[:half_batch_size],
-            audio_codes=audio_codes[:half_batch_size],
-            audio_lens=audio_lens[:half_batch_size],
-            text=text[:half_batch_size],
-            text_lens=text_lens[:half_batch_size],
-            durs=durs[:half_batch_size],
-            llm_emb=llm_emb[:half_batch_size],
-            random_sample=True,
-        )
-        (
-            text_sample2,
-            llm_emb_sample2,
-            dur_sample2,
-            text_sample_lens2,
-            audio_token_sample2,
-            audio_codes_sample2,
-            audio_token_sample_lens2,
-            context_codes2,
-            context_lens2,
-        ) = self.sample_context_audio_end(
-            audio_tokens=audio_tokens[half_batch_size:],
-            audio_codes=audio_codes[half_batch_size:],
-            audio_lens=audio_lens[half_batch_size:],
-            text=text[half_batch_size:],
-            durs=durs[half_batch_size:],
-            llm_emb=llm_emb[half_batch_size:],
-        )
-        text_sample = self._concat_tensors(text_sample1, text_sample2, pad_value=self.text_pad_token)
-        llm_emb_sample = self._concat_tensors(llm_emb_sample1, llm_emb_sample2)
-        dur_sample = self._concat_tensors(dur_sample1, dur_sample2)
-        text_sample_lens = torch.cat([text_sample_lens1, text_sample_lens2], dim=0)
-        audio_token_sample = self._concat_tensors(audio_token_sample1, audio_token_sample2)
-        audio_codes_sample = self._concat_tensors(audio_codes_sample1, audio_codes_sample2)
-        audio_token_sample_lens = torch.cat([audio_token_sample_lens1, audio_token_sample_lens2], dim=0)
-        context_codes = self._concat_tensors(context_codes1, context_codes2)
-        context_lens = torch.cat([context_lens1, context_lens2], dim=0)
-
-        return (
-            text_sample,
-            llm_emb_sample,
-            dur_sample,
-            text_sample_lens,
-            audio_token_sample,
-            audio_codes_sample,
-            audio_token_sample_lens,
-            context_codes,
-            context_lens,
-        )
-
     @typecheck(
         input_types={
             "text": NeuralType(('B', 'T_text'), TokenIndex()),
@@ -582,17 +303,18 @@ class DiscreteSpeechModel(ModelPT):
             "audio_tokens": NeuralType(('B', 'C', 'T_audio'), TokenIndex()),
             "audio_len": NeuralType(tuple('B'), LengthsType()),
             "llm_emb": NeuralType(('B', 'T_text', 'D'), TokenIndex()),
+            "context_text": NeuralType(('B', 'T_text'), TokenIndex()),
+            "context_text_len": NeuralType(tuple('B'), LengthsType()),
+            "context_tokens": NeuralType(('B', 'C', 'T_audio'), TokenIndex()),
+            "context_len": NeuralType(tuple('B'), LengthsType()),
         },
         output_types={
-            "audio_token_sample": NeuralType(('B', 'C', 'T_audio'), TokenIndex()),
-            "audio_token_sample_len": NeuralType(tuple('B'), LengthsType()),
             "semantic_tokens_pred": NeuralType(('B', 'C', 'T_audio'), TokenIndex()),
             "semantic_logits": NeuralType(('B', 'C', 'W', 'T_audio'), LogitsType()),
             "semantic_tokens_pred_pre": NeuralType(('B', 'C', 'T_audio'), TokenIndex()),
             "semantic_logits_pre": NeuralType(('B', 'C', 'W', 'T_audio'), LogitsType()),
             "acoustic_tokens_pred": NeuralType(('B', 'C', 'T_audio'), TokenIndex()),
             "acoustic_logits": NeuralType(('B', 'C', 'W', 'T_audio'), LogitsType()),
-            "text_sample_len": NeuralType(tuple('B'), LengthsType()),
             "dur_indices": NeuralType(('B', 'T_text'), TokenIndex()),
             "dur_indices_pred": NeuralType(('B', 'T_text'), TokenIndex()),
             "dur_logits": NeuralType(('B', 'D', 'T_text'), LogitsType()),
@@ -613,7 +335,27 @@ class DiscreteSpeechModel(ModelPT):
         audio_tokens,
         audio_len,
         llm_emb,
+        context_text,
+        context_text_len,
+        context_tokens,
+        context_len,
     ):
+        context_tokens_rearrange = rearrange(context_tokens, 'B C T -> C B T')
+        # [batch_size, code_dim, context_token_len]
+        context_codes = self.vector_quantizer.decode(indices=context_tokens_rearrange, input_len=audio_len).detach()
+        context_emb = self.get_context(audio_tokens=context_tokens, audio_len=context_len)
+        context_durs, context_dur_len, _, _, _ = self.aligner(
+            text=context_text,
+            text_len=context_text_len,
+            audio_codes=context_codes,
+            audio_len=context_len,
+            # context_emb=context_emb,
+        )
+        _, speaking_rate_indices = self.get_speaking_rate(text_len=context_text_len, durs=context_durs, dur_len=context_dur_len)
+        speaking_rate_indices = speaking_rate_indices.detach()
+
+        speaking_rate_indices_pred, speaking_rate_logits = self.speaking_rate_predictor(context_emb=context_emb)
+
         # Get duration information
         audio_tokens_rearrange = rearrange(audio_tokens, 'B C T -> C B T')
         # [batch_size, code_dim, audio_token_len]
@@ -627,64 +369,13 @@ class DiscreteSpeechModel(ModelPT):
         )
         durs = durs.detach()
         dur_len = dur_len.detach()
-        speaking_rate, speaking_rate_indices = self.get_speaking_rate(text_len=text_len, durs=durs, dur_len=dur_len)
+        speaking_rate, _ = self.get_speaking_rate(text_len=text_len, durs=durs, dur_len=dur_len)
         speaking_rate = speaking_rate.detach()
-        speaking_rate_indices = speaking_rate_indices.detach()
 
-        llm_emb = rearrange(llm_emb, 'B T D -> B D T')
-        if self.training:
-            (
-                text_sample,
-                llm_emb_sample,
-                dur_sample,
-                text_sample_len,
-                audio_token_sample,
-                audio_codes_sample,
-                audio_token_sample_len,
-                context_codes,
-                context_len,
-            ) = self.sample_context_audio_batch(
-                audio_tokens=audio_tokens,
-                audio_codes=audio_codes,
-                audio_lens=audio_len,
-                text=text,
-                text_lens=text_len,
-                durs=durs,
-                llm_emb=llm_emb,
-            )
-        else:
-            (
-                text_sample,
-                llm_emb_sample,
-                dur_sample,
-                text_sample_len,
-                audio_token_sample,
-                audio_codes_sample,
-                audio_token_sample_len,
-                context_codes,
-                context_len,
-            ) = self.sample_context_audio_start(
-                audio_tokens=audio_tokens,
-                audio_codes=audio_codes,
-                audio_lens=audio_len,
-                text=text,
-                text_lens=text_len,
-                durs=durs,
-                llm_emb=llm_emb,
-                random_sample=False,
-            )
-
-        dur_indices = self.duration_to_index(durs=dur_sample, lengths=text_sample_len)
-
-        context_emb = self.context_encoder(
-            audio_codes=context_codes,
-            audio_len=context_len,
-        )
-        speaking_rate_indices_pred, speaking_rate_logits = self.speaking_rate_predictor(context_emb=context_emb)
+        dur_indices = self.duration_to_index(durs=durs, lengths=dur_len)
 
         # [batch_size, text_len, hidden_dim]
-        llm_emb_sample = rearrange(llm_emb_sample, 'B D T -> B T D')
-        text_enc, dur_len, _ = self.text_encoder(text=text_sample, text_len=text_sample_len, context_emb=context_emb, llm_emb=llm_emb_sample)
+        text_enc, dur_len, _ = self.text_encoder(text=text, text_len=text_len, context_emb=context_emb, llm_emb=llm_emb)
 
         dur_indices_pred, dur_logits, dur_indices_pred_pre, dur_logits_pre = self.duration_decoder(
             inputs=text_enc,
@@ -693,24 +384,21 @@ class DiscreteSpeechModel(ModelPT):
             speaking_rate=speaking_rate,
         )
 
-        text_enc_repeated, _ = regulate_len(dur_sample, text_enc, pace=1.0)
-        audio_codes_sample = rearrange(audio_codes_sample, 'B C T -> B T C')
+        text_enc_repeated, _ = regulate_len(durs, text_enc, pace=1.0)
+        audio_codes_sample = rearrange(audio_codes, 'B C T -> B T C')
         semantic_tokens_pred_pre, semantic_logits_pre, semantic_tokens_pred, semantic_logits, acoustic_tokens_pred, acoustic_logits = self.decoder(
             hidden_state=text_enc_repeated,
-            audio_len=audio_token_sample_len,
+            audio_len=audio_len,
             audio_codes=audio_codes_sample,
         )
 
         return (
-            audio_token_sample,
-            audio_token_sample_len,
             semantic_tokens_pred,
             semantic_logits,
             semantic_tokens_pred_pre,
             semantic_logits_pre,
             acoustic_tokens_pred,
             acoustic_logits,
-            text_sample_len,
             dur_indices,
             dur_indices_pred,
             dur_logits,
@@ -732,18 +420,21 @@ class DiscreteSpeechModel(ModelPT):
         audio_len = batch_dict.get("audio_token_lens")
 
         text_list = batch_dict.get("text_string")
-        llm_emb = self.get_llm_emb(text_list)
+        llm_emb = self.get_llm_emb(text_list, text_len=text_len)
+
+        context_text = batch_dict.get("context_text")
+        context_text_len = batch_dict.get("context_text_lens")
+
+        context_tokens = batch_dict.get("context_tokens")
+        context_len = batch_dict.get("context_token_lens")
 
         (
-            audio_token_sample,
-            audio_token_sample_len,
             _,
             semantic_logits,
             _,
             semantic_logits_pre,
             _,
             acoustic_logits,
-            text_sample_len,
             dur_indices,
             _,
             dur_logits,
@@ -761,12 +452,16 @@ class DiscreteSpeechModel(ModelPT):
             audio_tokens=audio_tokens,
             audio_len=audio_len,
             llm_emb=llm_emb,
+            context_text=context_text,
+            context_text_len=context_text_len,
+            context_tokens=context_tokens,
+            context_len=context_len,
         )
 
-        semantic_tokens = audio_token_sample[:, : self.semantic_codebook_num, :]
-        acoustic_tokens = audio_token_sample[:, self.semantic_codebook_num: , :]
+        semantic_tokens = audio_tokens[:, : self.semantic_codebook_num, :]
+        acoustic_tokens = audio_tokens[:, self.semantic_codebook_num: , :]
 
-        audio_mask = get_mask_from_lengths(audio_token_sample_len)
+        audio_mask = get_mask_from_lengths(audio_len)
 
         semantic_token_loss = self.semantic_token_loss_fn(
             logits=semantic_logits, target_tokens=semantic_tokens, mask=audio_mask
@@ -783,7 +478,7 @@ class DiscreteSpeechModel(ModelPT):
         )
         train_acoustic_token_loss = self.audio_token_loss_scale * acoustic_token_loss
 
-        text_mask = get_mask_from_lengths(text_sample_len)
+        text_mask = get_mask_from_lengths(text_len)
 
         duration_loss = self.duration_loss_fn(logits=dur_logits, target_index=dur_indices.detach(), mask=text_mask)
         train_dur_loss = self.duration_loss_scale * duration_loss
@@ -848,18 +543,15 @@ class DiscreteSpeechModel(ModelPT):
         audio_len = batch_dict.get("audio_token_lens")
 
         text_list = batch_dict.get("text_string")
-        llm_emb = self.get_llm_emb(text_list)
+        llm_emb = self.get_llm_emb(text_list, text_len=text_len)
 
         (
-            audio_token_sample,
-            audio_token_sample_len,
             semantic_tokens_pred,
             semantic_logits,
             semantic_tokens_pred_pre,
             semantic_logits_pre,
             acoustic_tokens_pred,
             acoustic_logits,
-            text_sample_len,
             dur_indices,
             dur_indices_pred,
             dur_logits,
@@ -877,11 +569,15 @@ class DiscreteSpeechModel(ModelPT):
             audio_tokens=audio_tokens,
             audio_len=audio_len,
             llm_emb=llm_emb,
+            context_text=text,
+            context_text_len=text_len,
+            context_tokens=audio_tokens,
+            context_len=audio_len,
         )
 
-        audio_mask = get_mask_from_lengths(audio_token_sample_len)
-        semantic_tokens = audio_token_sample[:, : self.semantic_codebook_num, :]
-        acoustic_tokens = audio_token_sample[:, self.semantic_codebook_num: , :]
+        audio_mask = get_mask_from_lengths(audio_len)
+        semantic_tokens = audio_tokens[:, : self.semantic_codebook_num, :]
+        acoustic_tokens = audio_tokens[:, self.semantic_codebook_num: , :]
 
         semantic_token_loss = self.semantic_token_loss_fn(
             logits=semantic_logits, target_tokens=semantic_tokens, mask=audio_mask
@@ -890,7 +586,7 @@ class DiscreteSpeechModel(ModelPT):
             audio_mask, 'B T -> B 1 T'
         )
         semantic_token_accuracy = (
-            semantic_token_correct.sum() / audio_token_sample_len.sum() / self.semantic_codebook_num
+            semantic_token_correct.sum() / audio_tokens.sum() / self.semantic_codebook_num
         )
 
         semantic_token_loss_pre = self.semantic_token_loss_fn(
@@ -900,7 +596,7 @@ class DiscreteSpeechModel(ModelPT):
             audio_mask, 'B T -> B 1 T'
         )
         semantic_token_accuracy_pre = (
-            semantic_token_correct_pre.sum() / audio_token_sample_len.sum() / self.semantic_codebook_num
+            semantic_token_correct_pre.sum() / audio_tokens.sum() / self.semantic_codebook_num
         )
 
         acoustic_token_loss = self.acoustic_token_loss_fn(
@@ -910,10 +606,10 @@ class DiscreteSpeechModel(ModelPT):
             audio_mask, 'B T -> B 1 T'
         )
         acoustic_token_accuracy = (
-            acoustic_token_correct.sum() / audio_token_sample_len.sum() / self.acoustic_codebook_num
+            acoustic_token_correct.sum() / audio_tokens.sum() / self.acoustic_codebook_num
         )
 
-        text_mask = get_mask_from_lengths(text_sample_len)
+        text_mask = get_mask_from_lengths(text_len)
 
         duration_loss = self.duration_loss_fn(logits=dur_logits, target_index=dur_indices, mask=text_mask)
         dur_token_correct = (dur_indices == dur_indices_pred) * text_mask
@@ -960,7 +656,6 @@ class DiscreteSpeechModel(ModelPT):
             metrics[metric_name] = metric_loss
 
         self.log_dict(metrics, on_epoch=True, sync_dist=True)
-
 
     def on_before_optimizer_step(self, optimizer):
         for name, param in self.named_parameters():
@@ -1126,7 +821,7 @@ class DiscreteSpeechModel(ModelPT):
         max_speaking_rate=0.0,
         max_infer_length=750,
     ):
-        llm_emb = self.get_llm_emb(text_string)
+        llm_emb = self.get_llm_emb(text_string, text_len=text_len)
         llm_emb = llm_emb.float()
 
         context_emb = self.get_context(audio_tokens=context_tokens, audio_len=context_len)

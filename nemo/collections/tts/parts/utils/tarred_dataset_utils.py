@@ -109,6 +109,14 @@ class FileFilterIterator:
             if self.min_words and len(text.split(" ")) < self.min_words:
                 continue
 
+            context_text = entry["context_audio_text"]
+            # Remove all non-alphanumeric characters, making sure to keep accented and foreign characters
+            context_text = "".join([c for c in context_text if c == " " or c.isalnum()])
+            context_text = context_text.lower()
+            context_text = re.sub(r"\s+", " ", context_text)
+            context_text = context_text.strip()
+            entry["context_audio_text"] = context_text
+
             inputs["data"] = entry
             return inputs
 
