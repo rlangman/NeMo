@@ -174,7 +174,7 @@ def tarred_text_to_speech_collate_fn(
 
     context_text_token_list = []
     context_text_len_list = []
-
+    context_ssim_list = []
     for example in batch:
         token_list.append(example["tokens"])
         token_len_list.append(example["text_lens"])
@@ -182,6 +182,7 @@ def tarred_text_to_speech_collate_fn(
         if "context_text_tokens" in example:
             context_text_token_list.append(example["context_text_tokens"])
             context_text_len_list.append(example["context_text_lens"])
+            context_ssim_list.append(example["context_similarity"])
 
         text_list.append(example["text"])
 
@@ -206,6 +207,9 @@ def tarred_text_to_speech_collate_fn(
     for feature_reader in feature_readers:
         feature_dict = feature_reader.collate_fn(batch)
         batch_dict.update(feature_dict)
+
+    batch_context_ssim = torch.FloatTensor(context_ssim_list)
+    batch_dict["context_similarity"] = batch_context_ssim
 
     for feature_processor in feature_processors:
         processor_dict = feature_processor.collate_fn(batch)
@@ -383,6 +387,7 @@ class TarredTextToSpeechDataset(IterableDataset):
     def __init__(
         self,
         dataset_meta: Dict,
+        speaker_feature_reader: FeatureReader,
         text_tokenizer: Optional[BaseTokenizer] = None,
         sample_type: str = "concat",
         sample_args: Optional[Dict] = None,
@@ -398,6 +403,7 @@ class TarredTextToSpeechDataset(IterableDataset):
         global_rank: int = 0,
         world_size: int = 0,
         pc_dropout_rate: float = 0.0,
+        context_rate: float = 0.1,
     ):
         super().__init__()
         self.text_tokenizer = text_tokenizer
@@ -414,6 +420,9 @@ class TarredTextToSpeechDataset(IterableDataset):
             self.feature_readers = list(feature_readers.values())
         else:
             self.feature_readers = []
+
+        self.speaker_feature_reader = speaker_feature_reader
+        self.context_rate = context_rate
 
         if feature_processors:
             logging.info(f"Found feature processors {feature_processors.keys()}")
@@ -472,7 +481,9 @@ class TarredTextToSpeechDataset(IterableDataset):
 
         rename_args = {"meta": "json"}
         for feature_reader in self.feature_readers:
-            rename_args[feature_reader.feature_name] = feature_reader.get_tarred_suffixes()
+            rename_args[feature_reader.feature_suffix] = feature_reader.get_tarred_suffixes()
+
+        rename_args[self.speaker_feature_reader.feature_suffix] = self.speaker_feature_reader.get_tarred_suffixes()
 
         dataset = wds.DataPipeline(
             wds.SimpleShardList(urls=tar_filepaths),
@@ -507,19 +518,31 @@ class TarredTextToSpeechDataset(IterableDataset):
         example["tokens"] = text_tokens
         example["text_lens"] = text_len
 
-        context_text = data["context_audio_text"]
+        for feature_reader in self.feature_readers:
+            feature_bytes = inputs[feature_reader.feature_suffix]
+            feature_bytes_io = io.BytesIO(feature_bytes)
+            feature_dict = feature_reader.deserialize(feature_bytes_io)
+            example.update(feature_dict)
+
+        use_context = random.random() < self.context_rate
+        if use_context:
+            context_text = data["context_audio_text"]
+            context_similarity = data["context_speaker_similarity"]
+        else:
+            context_text = data["speaker_audio_text"]
+            context_similarity = data["speaker_audio_similarity"]
+            feature_bytes = inputs[self.speaker_feature_reader.feature_suffix]
+            feature_bytes_io = io.BytesIO(feature_bytes)
+            feature_dict = self.speaker_feature_reader.deserialize(feature_bytes_io)
+            example.update(feature_dict)
+
         context_text_tokens = self.text_tokenizer(context_text)
         context_text_tokens = torch.tensor(context_text_tokens, dtype=torch.int32)
         context_text_len = context_text_tokens.shape[0]
         example["context_audio_text"] = context_text
         example["context_text_tokens"] = context_text_tokens
         example["context_text_lens"] = context_text_len
-
-        for feature_reader in self.feature_readers:
-            feature_bytes = inputs[feature_reader.feature_name]
-            feature_bytes_io = io.BytesIO(feature_bytes)
-            feature_dict = feature_reader.deserialize(feature_bytes_io)
-            example.update(feature_dict)
+        example["context_similarity"] = context_similarity
 
         for processor in self.feature_processors:
             processor.process(example)

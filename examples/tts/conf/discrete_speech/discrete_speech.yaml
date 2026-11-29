@@ -50,12 +50,20 @@ feature_readers:
 train_feature_readers:
   audio_codec:
     _target_: nemo.collections.tts.parts.preprocessing.features.AudioCodecFeatureReader
+    feature_filename: "audio_tokens"
     feature_name: "audio_tokens"
     feature_len_field: "audio_token_lens"
   context_codec:
     _target_: nemo.collections.tts.parts.preprocessing.features.AudioCodecFeatureReader
+    feature_filename: "context_tokens"
     feature_name: "context_tokens"
     feature_len_field: "context_token_lens"
+
+speaker_feature_reader:
+  _target_: nemo.collections.tts.parts.preprocessing.features.AudioCodecFeatureReader
+  feature_filename: "speaker_tokens"
+  feature_name: "context_tokens"
+  feature_len_field: "context_token_lens"
 
 context_emb_dim: 512
 aligner_context_emb_dim: 256
@@ -119,6 +127,7 @@ model:
       dataset_args:
         dataset_meta: ${train_ds_meta}
         feature_readers: ${train_feature_readers}
+        speaker_feature_reader: ${speaker_feature_reader}
         batch_duration: ${batch_size}
         min_duration: 1.0
         max_duration: 20.1
@@ -165,7 +174,7 @@ model:
         duration_topk: 2
         duration_temperature: 0.5
         silence_pad_start: null
-        silence_pad_end: 5
+        silence_pad_end: 3
 
     dataset:
       dataset_type: default

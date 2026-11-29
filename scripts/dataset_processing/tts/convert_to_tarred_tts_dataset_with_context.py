@@ -322,6 +322,11 @@ class TTSTarredDatasetBuilder:
                     manifest_entry=entry, audio_dir=audio_dir, field_name="context_audio_filepath"
                 )
 
+                speaker_filepath_abs, speaker_filepath_rel = get_audio_filepaths(
+                    manifest_entry=entry, audio_dir=audio_dir, field_name="speaker_audio_filepath"
+                )
+
+
                 #if not audio_filepath_abs.exists():
                 #    raise FileNotFoundError(f"Could not find file: {audio_filepath_abs}")
 
@@ -372,8 +377,16 @@ class TTSTarredDatasetBuilder:
                 else:
                     context_text = entry["context_audio_text"]
 
+                if "speaker_audio_normalized_text" in entry:
+                    speaker_text = entry["speaker_audio_normalized_text"]
+                else:
+                    speaker_text = entry["speaker_audio_text"]
+
                 context_text = re.sub(r"\s+", " ", context_text)
                 context_text = context_text.strip()
+
+                speaker_text = re.sub(r"\s+", " ", speaker_text)
+                speaker_text = speaker_text.strip()
 
                 metadata_file = f"{base_filename}.json"
                 metadata = {
@@ -381,6 +394,10 @@ class TTSTarredDatasetBuilder:
                     'duration': entry['duration'],
                     'context_audio_text': context_text,
                     'context_audio_duration': entry['context_audio_duration'],
+                    'context_speaker_similarity': entry['context_speaker_similarity'],
+                    'speaker_audio_text': speaker_text,
+                    'speaker_audio_duration': entry['speaker_audio_duration'],
+                    'speaker_audio_similarity': entry['speaker_audio_similarity'],
                 }
                 bytes_io = io.BytesIO(json.dumps(metadata, ensure_ascii=False).encode('utf-8'))
                 bytes_io.seek(0)
@@ -398,6 +415,10 @@ class TTSTarredDatasetBuilder:
                     'context_audio_filepath': str(context_filepath_rel),
                     'context_audio_text': context_text,
                     'context_audio_duration': entry['context_audio_duration'],
+                    'context_speaker_similarity': entry['context_speaker_similarity'],
+                    'speaker_audio_text': speaker_text,
+                    'speaker_audio_duration': entry['speaker_audio_duration'],
+                    'speaker_audio_similarity': entry['speaker_audio_similarity'],
                 }
 
                 out_entries.append(out_entry)

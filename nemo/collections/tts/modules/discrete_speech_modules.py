@@ -429,6 +429,8 @@ class TextEncoder(NeuralModule):
         llm_mask_min=0.0,
         llm_mask_max=0.0,
         llm_mask_alpha=1.0,
+        ssim_min=0.65,
+        ssim_max=0.95
     ):
         super(TextEncoder, self).__init__()
         self.d_model = d_model
@@ -467,12 +469,22 @@ class TextEncoder(NeuralModule):
         else:
             self.llm_masking = None
 
+        self.context_ssim_cond_layer = torch.nn.Linear(1, self.d_model)
+        self.context_ssim_min = ssim_min
+        self.context_ssim_range = ssim_max - self.context_ssim_min
+
+    def _scale_context_ssim(self, context_ssim):
+        scaled = (context_ssim - self.context_ssim_min) / self.context_ssim_range
+        scaled = torch.clamp(scaled, min=0.0, max=1.0)
+        return scaled
+
     @property
     def input_types(self):
         return {
             "text": NeuralType(('B', 'T_text'), EncodedRepresentation()),
             "text_len": NeuralType(('B'), LengthsType()),
             "context_emb": NeuralType(('B', 'D'), EncodedRepresentation()),
+            "context_ssim": NeuralType(('B'), FloatType()),
             "llm_emb": NeuralType(('B', 'T_text', 'D'), EncodedRepresentation()),
         }
 
@@ -485,7 +497,7 @@ class TextEncoder(NeuralModule):
         }
 
     @typecheck()
-    def forward(self, text, text_len, context_emb, llm_emb):
+    def forward(self, text, text_len, context_emb, context_ssim, llm_emb):
         text_mask = get_mask_from_lengths(text_len)
         text_emb = self.word_emb(text)
 
@@ -515,7 +527,10 @@ class TextEncoder(NeuralModule):
 
         context_emb = rearrange(context_emb, 'B D -> B 1 D')
         context_res = self.context_cond_layer(context_emb)
-        out = out + context_res
+        context_ssim = self._scale_context_ssim(context_ssim)
+        context_ssim_emb = rearrange(context_ssim, 'B -> B 1 1')
+        context_ssim_res = self.context_ssim_cond_layer(context_ssim_emb)
+        out = out + context_res + context_ssim_res
         out = out * rearrange(out_mask, 'B T -> B T 1')
 
         return out, out_len, text_durs

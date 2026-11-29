@@ -223,6 +223,7 @@ class NumpyFeatureReader(FeatureReader):
         sample_rate: int = 22050,
         hop_length: int = 256,
         feature_filename: Optional[str] = None,
+        feature_suffix: Optional[str] = None,
         manifest_field: str = "audio_filepath",
         use_offset: bool = False,
     ):
@@ -236,6 +237,11 @@ class NumpyFeatureReader(FeatureReader):
         else:
             self.feature_filename = feature_name
 
+        if feature_suffix:
+            self.feature_suffix = feature_suffix
+        else:
+            self.feature_suffix = feature_name
+
     def get_feature_filepath(
         self, manifest_entry: Dict[str, Any], audio_dir: Path, feature_dir: Path
     ) -> Path:
@@ -248,7 +254,7 @@ class NumpyFeatureReader(FeatureReader):
         )
 
     def get_tarred_suffix(self, feature_filepath: Optional[Path]) -> str:
-        suffix = f"{self.feature_name}.npy"
+        suffix = f"{self.feature_suffix}.npy"
         return suffix
 
     def get_tarred_suffixes(self) -> str:
@@ -417,6 +423,7 @@ class AudioCodecFeatureReader(NumpyFeatureReader):
     def __init__(
         self,
         feature_name: str = "audio_tokens",
+        feature_suffix: str = "audio_tokens",
         feature_filename: str = "audio_tokens",
         feature_len_field: str = "audio_token_lens",
         manifest_field: str = "audio_filepath",
@@ -425,6 +432,7 @@ class AudioCodecFeatureReader(NumpyFeatureReader):
     ):
         super().__init__(
             feature_name=feature_name,
+            feature_suffix=feature_suffix,
             feature_filename=feature_filename,
             sample_rate=sample_rate,
             hop_length=hop_length,
