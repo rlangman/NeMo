@@ -429,8 +429,7 @@ class TextEncoder(NeuralModule):
         llm_mask_min=0.0,
         llm_mask_max=0.0,
         llm_mask_alpha=1.0,
-        ssim_min=0.65,
-        ssim_max=0.95
+        ssim_min=0.9
     ):
         super(TextEncoder, self).__init__()
         self.d_model = d_model
@@ -469,14 +468,15 @@ class TextEncoder(NeuralModule):
         else:
             self.llm_masking = None
 
-        self.context_ssim_cond_layer = torch.nn.Linear(1, self.d_model)
+        self.context_ssim_low_emb = torch.nn.Parameter(torch.zeros([1, 1, self.d_model]))
+        self.context_ssim_high_emb = torch.nn.Parameter(torch.zeros([1, 1, self.d_model]))
         self.context_ssim_min = ssim_min
-        self.context_ssim_range = ssim_max - self.context_ssim_min
 
-    def _scale_context_ssim(self, context_ssim):
-        scaled = (context_ssim - self.context_ssim_min) / self.context_ssim_range
-        scaled = torch.clamp(scaled, min=0.0, max=1.0)
-        return scaled
+    def _get_context_ssim_emb(self, context_ssim):
+        ssim_high = context_ssim > self.context_ssim_min
+        ssim_high = rearrange(ssim_high, 'B -> B 1 1')
+        ssim_emb = torch.where(ssim_high, self.context_ssim_high_emb, self.context_ssim_low_emb)
+        return ssim_emb
 
     @property
     def input_types(self):
@@ -527,10 +527,8 @@ class TextEncoder(NeuralModule):
 
         context_emb = rearrange(context_emb, 'B D -> B 1 D')
         context_res = self.context_cond_layer(context_emb)
-        context_ssim = self._scale_context_ssim(context_ssim)
-        context_ssim_emb = rearrange(context_ssim, 'B -> B 1 1')
-        context_ssim_res = self.context_ssim_cond_layer(context_ssim_emb)
-        out = out + context_res + context_ssim_res
+        context_ssim_emb = self._get_context_ssim_emb(context_ssim)
+        out = out + context_res + context_ssim_emb
         out = out * rearrange(out_mask, 'B T -> B T 1')
 
         return out, out_len, text_durs
