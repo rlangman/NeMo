@@ -128,12 +128,10 @@ def text_to_speech_collate_fn(
     audio_filepath_list = []
     token_list = []
     token_len_list = []
-    text_list = []
 
     for example in batch:
         dataset_name_list.append(example["dataset_name"])
         audio_filepath_list.append(example["audio_filepath"])
-        text_list.append(example["text"])
 
         token_list.append(example["tokens"])
         token_len_list.append(example["text_lens"])
@@ -141,7 +139,6 @@ def text_to_speech_collate_fn(
     batch_dict = {
         "dataset_names": dataset_name_list,
         "audio_filepaths": audio_filepath_list,
-        "text_string": text_list,
     }
 
     if len(token_list) > 0:
@@ -170,7 +167,6 @@ def tarred_text_to_speech_collate_fn(
 ):
     token_list = []
     token_len_list = []
-    text_list = []
 
     context_text_token_list = []
     context_text_len_list = []
@@ -184,11 +180,7 @@ def tarred_text_to_speech_collate_fn(
             context_text_len_list.append(example["context_text_lens"])
             context_ssim_list.append(example["context_similarity"])
 
-        text_list.append(example["text"])
-
-    batch_dict = {
-        "text_string": text_list,
-    }
+    batch_dict = {}
 
     if len(token_list) > 0:
         batch_token_len = torch.IntTensor(token_len_list)

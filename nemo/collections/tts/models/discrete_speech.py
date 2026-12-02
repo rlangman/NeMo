@@ -131,32 +131,6 @@ class DiscreteSpeechModel(ModelPT):
             self.aligner.eval()
             self.aligner.freeze()
 
-        llm_model_name = "google/t5gemma-2-270m-270m"
-
-        try:
-            llm_config = AutoConfig.from_pretrained(llm_model_name, local_files_only=True)
-            self.llm_tokenizer = AutoProcessor.from_pretrained(llm_model_name, local_files_only=True)
-            self.llm_encoder = T5Gemma2TextEncoder.from_pretrained(
-                llm_model_name,
-                config=llm_config.encoder.text_config,
-                key_mapping={r"^model\.encoder\.": ""},
-                local_files_only=True,
-            )
-        except OSError:
-            print("Downloading LLM from HF")
-            llm_config = AutoConfig.from_pretrained(llm_model_name, local_files_only=False)
-            self.llm_tokenizer = AutoProcessor.from_pretrained(llm_model_name, local_files_only=False)
-            self.llm_encoder = T5Gemma2TextEncoder.from_pretrained(
-                llm_model_name,
-                config=llm_config.encoder.text_config,
-                key_mapping={r"^model\.encoder\.": ""},
-                local_files_only=False,
-            )
-
-        self.llm_encoder.eval()
-        for param in self.llm_encoder.parameters():
-            param.requires_grad = False
-
         # Reconstruction losses
         self.audio_token_loss_scale = cfg.get("audio_token_loss_scale", 1.0)
         audio_label_smoothing = cfg.get("audio_label_smoothing", 0.0)
@@ -215,59 +189,6 @@ class DiscreteSpeechModel(ModelPT):
         token_tensor = torch.tensor(text_tokens).unsqueeze_(0).long().to(self.device)
         return token_tensor
 
-    def get_llm_emb(self, text_list, text_len):
-        """Return embeddings padded to max(text_len), with each example cropped or zero-padded to its length."""
-        inputs = self.llm_tokenizer(
-            text=text_list,
-            padding=True,
-            return_offsets_mapping=True,
-            return_special_tokens_mask=True,
-            return_tensors="pt",
-        )
-        token_ids = inputs["input_ids"]
-        offsets = inputs["offset_mapping"]
-        attention_mask = inputs["attention_mask"]
-
-        with torch.no_grad():
-            inputs = inputs.to(self.llm_encoder.device)
-            output = self.llm_encoder(**inputs, return_dict=True)
-            llm_emb = output.last_hidden_state
-            llm_emb = llm_emb * rearrange(attention_mask.to(self.llm_encoder.device), 'B T -> B T 1')
-
-        llm_dur_list = []
-        max_len = 0
-        for i in range(len(text_list)):
-            durs = []
-            for token_id, (start, end), keep in zip(
-                token_ids[i].tolist(),
-                offsets[i].tolist(),
-                attention_mask[i].tolist(),
-            ):
-                if not keep:
-                    continue
-                if token_id == 2:
-                    # BOS token
-                    durs.append(1)
-                else:
-                    dur = end - start
-                    durs.append(dur)
-
-            # Include EOS duration
-            #durs.append(1)
-            eos_dur = text_len[i] - sum(durs)
-            durs.append(eos_dur)
-
-            max_len = max(max_len, len(durs))
-            durs = torch.IntTensor(durs)
-            llm_dur_list.append(durs)
-
-        llm_durs = stack_tensors(tensors=llm_dur_list, max_lens=[max_len]).to(llm_emb.device)
-
-        llm_emb = torch.nn.functional.pad(llm_emb, (0, 0, 0, 1))  # Add EOS
-        llm_emb, _ = regulate_len(llm_durs, llm_emb, pace=1.0)
-
-        return llm_emb
-
     def get_context(self, audio_tokens, audio_len):
         if self.training:
             # Select random context length for each batch element
@@ -302,7 +223,6 @@ class DiscreteSpeechModel(ModelPT):
             "text_len": NeuralType(tuple('B'), LengthsType()),
             "audio_tokens": NeuralType(('B', 'C', 'T_audio'), TokenIndex()),
             "audio_len": NeuralType(tuple('B'), LengthsType()),
-            "llm_emb": NeuralType(('B', 'T_text', 'D'), TokenIndex()),
             "context_text": NeuralType(('B', 'T_text'), TokenIndex()),
             "context_text_len": NeuralType(tuple('B'), LengthsType()),
             "context_tokens": NeuralType(('B', 'C', 'T_audio'), TokenIndex()),
@@ -335,7 +255,6 @@ class DiscreteSpeechModel(ModelPT):
         text_len,
         audio_tokens,
         audio_len,
-        llm_emb,
         context_text,
         context_text_len,
         context_tokens,
@@ -377,7 +296,7 @@ class DiscreteSpeechModel(ModelPT):
         dur_indices = self.duration_to_index(durs=durs, lengths=dur_len)
 
         # [batch_size, text_len, hidden_dim]
-        text_enc, dur_len, _ = self.text_encoder(text=text, text_len=text_len, context_emb=context_emb, context_ssim=context_ssim, llm_emb=llm_emb)
+        text_enc, dur_len, _ = self.text_encoder(text=text, text_len=text_len, context_emb=context_emb, context_ssim=context_ssim)
 
         dur_indices_pred, dur_logits, dur_indices_pred_pre, dur_logits_pre = self.duration_decoder(
             inputs=text_enc,
@@ -421,9 +340,6 @@ class DiscreteSpeechModel(ModelPT):
         audio_tokens = batch_dict.get("audio_tokens")
         audio_len = batch_dict.get("audio_token_lens")
 
-        text_list = batch_dict.get("text_string")
-        llm_emb = self.get_llm_emb(text_list, text_len=text_len)
-
         context_text = batch_dict.get("context_text")
         context_text_len = batch_dict.get("context_text_lens")
 
@@ -455,7 +371,6 @@ class DiscreteSpeechModel(ModelPT):
             text_len=text_len,
             audio_tokens=audio_tokens,
             audio_len=audio_len,
-            llm_emb=llm_emb,
             context_text=context_text,
             context_text_len=context_text_len,
             context_tokens=context_tokens,
@@ -547,9 +462,6 @@ class DiscreteSpeechModel(ModelPT):
         audio_tokens = batch_dict.get("audio_tokens")
         audio_len = batch_dict.get("audio_token_lens")
 
-        text_list = batch_dict.get("text_string")
-        llm_emb = self.get_llm_emb(text_list, text_len=text_len)
-
         context_ssim = torch.ones(size=text_len.shape, device=text_len.device, dtype=torch.float32)
 
         (
@@ -575,7 +487,6 @@ class DiscreteSpeechModel(ModelPT):
             text_len=text_len,
             audio_tokens=audio_tokens,
             audio_len=audio_len,
-            llm_emb=llm_emb,
             context_text=text,
             context_text_len=text_len,
             context_tokens=audio_tokens,
@@ -809,7 +720,6 @@ class DiscreteSpeechModel(ModelPT):
         self,
         text,
         text_len,
-        text_string,
         context_tokens,
         context_len,
         frames_per_iter=1,
@@ -830,9 +740,6 @@ class DiscreteSpeechModel(ModelPT):
         max_infer_length=750,
         context_ssim=1.0,
     ):
-        llm_emb = self.get_llm_emb(text_string, text_len=text_len)
-        llm_emb = llm_emb.float()
-
         context_emb = self.get_context(audio_tokens=context_tokens, audio_len=context_len)
         context_ssim = context_ssim * torch.ones(size=text_len.shape, device=text_len.device, dtype=torch.float32)
 
@@ -842,7 +749,7 @@ class DiscreteSpeechModel(ModelPT):
             speaking_rate = torch.clamp(speaking_rate, min=min_speaking_rate, max=max_speaking_rate)
 
         # [batch_size, text_len, hidden_dim]
-        text_enc, dur_len, text_durs = self.text_encoder(text=text, text_len=text_len, context_emb=context_emb, context_ssim=context_ssim, llm_emb=llm_emb)
+        text_enc, dur_len, text_durs = self.text_encoder(text=text, text_len=text_len, context_emb=context_emb, context_ssim=context_ssim)
         # [batch_size, text_len]
 
         dur_indices = self.duration_decoder.infer(

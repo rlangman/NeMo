@@ -422,13 +422,9 @@ class TextEncoder(NeuralModule):
         eos_id,
         space_id,
         space_dur,
-        llm_dim=640,
         mask_min=0.0,
         mask_max=0.0,
         mask_alpha=1.0,
-        llm_mask_min=0.0,
-        llm_mask_max=0.0,
-        llm_mask_alpha=1.0,
         ssim_min=0.9
     ):
         super(TextEncoder, self).__init__()
@@ -436,7 +432,6 @@ class TextEncoder(NeuralModule):
 
         self.word_emb = torch.nn.Embedding(n_embed, d_model, padding_idx=padding_idx)
         self.context_cond_layer = torch.nn.Linear(d_context, self.d_model)
-        self.llm_cond_layer = torch.nn.Linear(llm_dim, self.d_model)
         self.transformer = transformer
         if down_sample_rate and down_sample_rate > 1:
             self.downsample_layer = TextDownSampling(
@@ -459,15 +454,6 @@ class TextEncoder(NeuralModule):
         else:
             self.text_masking = None
 
-        if llm_mask_max > 0.0:
-            self.llm_masking = FeatureMasking(
-                mask_min=llm_mask_min,
-                mask_max=llm_mask_max,
-                mask_alpha=llm_mask_alpha
-            )
-        else:
-            self.llm_masking = None
-
         self.context_ssim_low_emb = torch.nn.Parameter(torch.zeros([1, 1, self.d_model]))
         self.context_ssim_high_emb = torch.nn.Parameter(torch.zeros([1, 1, self.d_model]))
         self.context_ssim_min = ssim_min
@@ -485,7 +471,6 @@ class TextEncoder(NeuralModule):
             "text_len": NeuralType(('B'), LengthsType()),
             "context_emb": NeuralType(('B', 'D'), EncodedRepresentation()),
             "context_ssim": NeuralType(('B'), FloatType()),
-            "llm_emb": NeuralType(('B', 'T_text', 'D'), EncodedRepresentation()),
         }
 
     @property
@@ -497,15 +482,10 @@ class TextEncoder(NeuralModule):
         }
 
     @typecheck()
-    def forward(self, text, text_len, context_emb, context_ssim, llm_emb):
+    def forward(self, text, text_len, context_emb, context_ssim):
         text_mask = get_mask_from_lengths(text_len)
         text_emb = self.word_emb(text)
 
-        llm_cond = self.llm_cond_layer(llm_emb)
-        if self.training and self.llm_masking is not None:
-            llm_cond = self.llm_masking.apply_dropout(inputs=llm_cond, input_len=text_len)
-
-        text_emb = text_emb + llm_cond
         text_emb = text_emb * rearrange(text_mask, 'B T -> B T 1')
 
         if self.training and self.text_masking is not None:
