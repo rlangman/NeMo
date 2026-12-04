@@ -366,19 +366,30 @@ class ContextEncoder(NeuralModule):
         output_dim,
         d_model,
         transformer,
+        ssim_min=0.94,
     ):
         super(ContextEncoder, self).__init__()
         self.pre_conv1 = Conv1d(in_channels=input_dim, out_channels=d_model, activation="gelu")
         self.pre_conv2 = Conv1d(in_channels=d_model, out_channels=d_model)
         self.transformer = transformer
-        self.input_emb = torch.nn.Parameter(torch.zeros([1, 1, d_model]))
         self.emb_layer = torch.nn.Linear(in_features=d_model, out_features=output_dim)
+
+        self.context_ssim_low_emb = torch.nn.Parameter(torch.zeros([1, 1, d_model]))
+        self.context_ssim_high_emb = torch.nn.Parameter(torch.zeros([1, 1, d_model]))
+        self.context_ssim_min = ssim_min
+
+    def _get_context_ssim_emb(self, context_ssim):
+        ssim_high = context_ssim > self.context_ssim_min
+        ssim_high = rearrange(ssim_high, 'B -> B 1 1')
+        ssim_emb = torch.where(ssim_high, self.context_ssim_high_emb, self.context_ssim_low_emb)
+        return ssim_emb
 
     @property
     def input_types(self):
         return {
             "audio_codes": NeuralType(('B', 'C', 'T_audio'), EncodedRepresentation()),
             "audio_len": NeuralType(tuple('B'), LengthsType()),
+            "context_ssim": NeuralType(('B'), FloatType()),
         }
 
     @property
@@ -388,7 +399,7 @@ class ContextEncoder(NeuralModule):
         }
 
     @typecheck()
-    def forward(self, audio_codes, audio_len):
+    def forward(self, audio_codes, audio_len, context_ssim):
         batch_size = audio_codes.size(0)
         mask = get_mask_from_lengths(audio_len)
 
@@ -396,7 +407,7 @@ class ContextEncoder(NeuralModule):
         context = self.pre_conv2(inputs=context, mask=mask)
 
         context = rearrange(context, 'B D T -> B T D')
-        context_input_emb = self.input_emb.tile([batch_size, 1, 1])
+        context_input_emb = self._get_context_ssim_emb(context_ssim)
 
         context_input_len = audio_len + 1
         context_mask = get_mask_from_lengths(context_input_len)
@@ -423,13 +434,9 @@ class TextEncoder(NeuralModule):
         space_id,
         space_dur,
         llm_dim=640,
-        mask_min=0.0,
-        mask_max=0.0,
-        mask_alpha=1.0,
         llm_mask_min=0.0,
         llm_mask_max=1.0,
         llm_mask_alpha=1.0,
-        ssim_min=0.94
     ):
         super(TextEncoder, self).__init__()
         self.d_model = d_model
@@ -450,15 +457,6 @@ class TextEncoder(NeuralModule):
         else:
             self.downsample_layer = None
 
-        if mask_max > 0.0:
-            self.text_masking = FeatureMasking(
-                mask_min=mask_min,
-                mask_max=mask_max,
-                mask_alpha=mask_alpha
-            )
-        else:
-            self.text_masking = None
-
         if llm_mask_max > 0.0:
             self.llm_masking = FeatureMasking(
                 mask_min=llm_mask_min,
@@ -468,23 +466,12 @@ class TextEncoder(NeuralModule):
         else:
             self.llm_masking = None
 
-        self.context_ssim_low_emb = torch.nn.Parameter(torch.zeros([1, 1, self.d_model]))
-        self.context_ssim_high_emb = torch.nn.Parameter(torch.zeros([1, 1, self.d_model]))
-        self.context_ssim_min = ssim_min
-
-    def _get_context_ssim_emb(self, context_ssim):
-        ssim_high = context_ssim > self.context_ssim_min
-        ssim_high = rearrange(ssim_high, 'B -> B 1 1')
-        ssim_emb = torch.where(ssim_high, self.context_ssim_high_emb, self.context_ssim_low_emb)
-        return ssim_emb
-
     @property
     def input_types(self):
         return {
             "text": NeuralType(('B', 'T_text'), EncodedRepresentation()),
             "text_len": NeuralType(('B'), LengthsType()),
             "context_emb": NeuralType(('B', 'D'), EncodedRepresentation()),
-            "context_ssim": NeuralType(('B'), FloatType()),
             "llm_emb": NeuralType(('B', 'T_text', 'D'), EncodedRepresentation()),
         }
 
@@ -497,7 +484,7 @@ class TextEncoder(NeuralModule):
         }
 
     @typecheck()
-    def forward(self, text, text_len, context_emb, context_ssim, llm_emb):
+    def forward(self, text, text_len, context_emb, llm_emb):
         text_mask = get_mask_from_lengths(text_len)
         text_emb = self.word_emb(text)
 
@@ -507,10 +494,6 @@ class TextEncoder(NeuralModule):
 
         text_emb = text_emb + llm_cond
         text_emb = text_emb * rearrange(text_mask, 'B T -> B T 1')
-
-        if self.training and self.text_masking is not None:
-            print(f"Masking {self.text_masking.mask_max}")
-            text_emb = self.text_masking.apply_dropout(inputs=text_emb, input_len=text_len)
 
         out = self.transformer(x=text_emb, x_mask=text_mask)['output']
 
@@ -527,8 +510,7 @@ class TextEncoder(NeuralModule):
 
         context_emb = rearrange(context_emb, 'B D -> B 1 D')
         context_res = self.context_cond_layer(context_emb)
-        context_ssim_emb = self._get_context_ssim_emb(context_ssim)
-        out = out + context_res + context_ssim_emb
+        out = out + context_res
         out = out * rearrange(out_mask, 'B T -> B T 1')
 
         return out, out_len, text_durs
