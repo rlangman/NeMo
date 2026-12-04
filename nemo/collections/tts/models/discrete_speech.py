@@ -268,7 +268,7 @@ class DiscreteSpeechModel(ModelPT):
 
         return llm_emb
 
-    def get_context(self, audio_tokens, audio_len):
+    def get_context(self, audio_tokens, audio_len, context_ssim):
         if self.training:
             # Select random context length for each batch element
             rand_lens = self.context_min_len + (self.context_max_len - self.context_min_len + 1) * torch.rand(audio_len.shape, device=audio_len.device)
@@ -293,6 +293,7 @@ class DiscreteSpeechModel(ModelPT):
         context_emb = self.context_encoder(
             audio_codes=context_codes,
             audio_len=context_len,
+            context_ssim=context_ssim,
         )
         return context_emb
 
@@ -345,7 +346,7 @@ class DiscreteSpeechModel(ModelPT):
         context_tokens_rearrange = rearrange(context_tokens, 'B C T -> C B T')
         # [batch_size, code_dim, context_token_len]
         context_codes = self.vector_quantizer.decode(indices=context_tokens_rearrange, input_len=audio_len).detach()
-        context_emb = self.get_context(audio_tokens=context_tokens, audio_len=context_len)
+        context_emb = self.get_context(audio_tokens=context_tokens, audio_len=context_len, context_ssim=context_ssim)
         context_durs, context_dur_len, _, _, _ = self.aligner(
             text=context_text,
             text_len=context_text_len,
@@ -377,7 +378,7 @@ class DiscreteSpeechModel(ModelPT):
         dur_indices = self.duration_to_index(durs=durs, lengths=dur_len)
 
         # [batch_size, text_len, hidden_dim]
-        text_enc, dur_len, _ = self.text_encoder(text=text, text_len=text_len, context_emb=context_emb, context_ssim=context_ssim, llm_emb=llm_emb)
+        text_enc, dur_len, _ = self.text_encoder(text=text, text_len=text_len, context_emb=context_emb, llm_emb=llm_emb)
 
         dur_indices_pred, dur_logits, dur_indices_pred_pre, dur_logits_pre = self.duration_decoder(
             inputs=text_enc,
@@ -828,13 +829,13 @@ class DiscreteSpeechModel(ModelPT):
         min_speaking_rate=-0.5,
         max_speaking_rate=0.5,
         max_infer_length=750,
-        context_ssim=1.0,
+        input_ssim=1.0,
     ):
         llm_emb = self.get_llm_emb(text_string, text_len=text_len)
         llm_emb = llm_emb.float()
 
-        context_emb = self.get_context(audio_tokens=context_tokens, audio_len=context_len)
-        context_ssim = context_ssim * torch.ones(size=text_len.shape, device=text_len.device, dtype=torch.float32)
+        context_ssim = input_ssim * torch.ones(size=text_len.shape, device=text_len.device, dtype=torch.float32)
+        context_emb = self.get_context(audio_tokens=context_tokens, audio_len=context_len, context_ssim=context_ssim)
 
         if speaking_rate is None:
             speaking_rate_indices, _ = self.speaking_rate_predictor(context_emb=context_emb)
@@ -842,7 +843,7 @@ class DiscreteSpeechModel(ModelPT):
             speaking_rate = torch.clamp(speaking_rate, min=min_speaking_rate, max=max_speaking_rate)
 
         # [batch_size, text_len, hidden_dim]
-        text_enc, dur_len, text_durs = self.text_encoder(text=text, text_len=text_len, context_emb=context_emb, context_ssim=context_ssim, llm_emb=llm_emb)
+        text_enc, dur_len, text_durs = self.text_encoder(text=text, text_len=text_len, context_emb=context_emb, llm_emb=llm_emb)
         # [batch_size, text_len]
 
         dur_indices = self.duration_decoder.infer(
