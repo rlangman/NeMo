@@ -762,12 +762,12 @@ class DiscreteSpeechArtifactGenerator(ArtifactGenerator):
         log_audio: bool = False,
         log_alignment: bool = False,
         frames_per_iter: int = 1,
-        audio_weight: float = 1.0,
+        audio_weight: float = 1.5,
         audio_topk: Optional[int] = None,
         audio_temperature: Optional[float] = 1.0,
         acoustic_topk: Optional[int] = None,
         acoustic_temperature: Optional[float] = 1.0,
-        duration_weight: float = 1.0,
+        duration_weight: float = 1.5,
         duration_topk: Optional[int] = None,
         duration_temperature: Optional[float] = 1.0,
         silence_pad_start: Optional[int] = None,
@@ -874,7 +874,6 @@ class DiscreteSpeechArtifactGenerator(ArtifactGenerator):
                 )
                 audio_artifacts.append(audio_artifact)
 
-
         if self.log_alignment:
             with torch.no_grad():
                 _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, attn_hard, attn, _  = model(
@@ -891,7 +890,7 @@ class DiscreteSpeechArtifactGenerator(ArtifactGenerator):
             attn = rearrange(attn, "B 1 T_spec T_text -> B T_text T_spec")
             attn_hard = rearrange(attn_hard, "B 1 T_spec T_text -> B T_text T_spec")
             for i, (dataset_name, audio_id) in enumerate(zip(dataset_names, audio_ids)):
-                #attn_path = Path(f"{dataset_name}/{audio_id}_align.png")
+                # attn_path = Path(f"{dataset_name}/{audio_id}_align.png")
                 attn_path = Path(f"{dataset_name}/{audio_id}"[:85] + "_align.png")
                 attn_i = attn[i, : text_len[i], : audio_len[i]].cpu().numpy()
                 alignment_artifact = ImageArtifact(
@@ -903,7 +902,7 @@ class DiscreteSpeechArtifactGenerator(ArtifactGenerator):
                 )
                 image_artifacts.append(alignment_artifact)
 
-                #attn_hard_path = Path(f"{dataset_name}/{audio_id}_align_hard.png")
+                # attn_hard_path = Path(f"{dataset_name}/{audio_id}_align_hard.png")
                 attn_hard_path = Path(f"{dataset_name}/{audio_id}"[:85] + "_align_hard.png")
                 attn_hard_i = attn_hard[i, : text_len[i], : audio_len[i]].cpu().numpy()
                 alignment_hard_artifact = ImageArtifact(
@@ -916,7 +915,6 @@ class DiscreteSpeechArtifactGenerator(ArtifactGenerator):
                 image_artifacts.append(alignment_hard_artifact)
 
         return audio_artifacts, image_artifacts
-
 
     def generate_artifacts(
         self, model: LightningModule, batch_dict: Dict, initial_log: bool = False

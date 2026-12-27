@@ -654,14 +654,12 @@ class DurationDecoder(NeuralModule):
         dur_len,
         speaking_rate,
         frames_per_iter,
-        infer_weight=1.0,
+        infer_weight=1.5,
         topk=None,
         temperature=None,
         silence_pad_start=None,
         silence_pad_end=None,
     ):
-        ar_weight = infer_weight / (1.0 + infer_weight)
-        parallel_weight = 1.0 / (1.0 + infer_weight)
         batch_size = inputs.shape[0]
         # [B, T]
         dur_mask = get_mask_from_lengths(dur_len, pad_to_factor=frames_per_iter)
@@ -703,7 +701,7 @@ class DurationDecoder(NeuralModule):
                 dur_indices=dur_indices_i,
             )
             logits_i = rearrange(logits_i, 'B C T -> B T C')
-            logits = (parallel_weight * logits_parallel[:, :i + frames_per_iter]) + (ar_weight * logits_i)
+            logits = logits_i + infer_weight * logits_parallel[:, :len_i]
 
             if topk is None:
                 dur_indices_i = logits.max(dim=2).indices
@@ -827,7 +825,6 @@ class AcousticLayer(NeuralModule):
             hidden_state=hidden_state, audio_mask=audio_mask, topk=topk, temperature=temperature
         )
         return hidden_state, audio_tokens, audio_logits
-
 
 
 class AudioDecoder(NeuralModule):
@@ -1003,7 +1000,7 @@ class AudioDecoder(NeuralModule):
         audio_len,
         frames_per_iter,
         vector_quantizer,
-        infer_weight=1.0,
+        infer_weight=1.5,
         topk=None,
         temperature=None,
         cond_layers=None,
@@ -1013,8 +1010,6 @@ class AudioDecoder(NeuralModule):
         if cond_layers is None:
             cond_layers = set(range(len(self.acoustic_layers)))
 
-        ar_weight = infer_weight / (1.0 + infer_weight)
-        parallel_weight = 1.0 / (1.0 + infer_weight)
         batch_size = inputs.shape[0]
         # [B, T]
         audio_mask = get_mask_from_lengths(audio_len, pad_to_factor=frames_per_iter)
@@ -1059,7 +1054,7 @@ class AudioDecoder(NeuralModule):
                 cond_mask=audio_cond_mask_i,
             )
             logits_i = rearrange(logits_i, 'B C W T -> B T C W')
-            logits = (parallel_weight * logits_parallel[:, :len_i]) + (ar_weight * logits_i)
+            logits = logits_i + infer_weight * logits_parallel[:, :len_i]
 
             if topk is None:
                 semantic_tokens_i = logits.max(dim=3).indices

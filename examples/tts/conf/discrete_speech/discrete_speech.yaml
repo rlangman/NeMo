@@ -165,12 +165,12 @@ model:
         audio_codec_path: ${audio_codec_path}
         log_audio: true
         log_alignment: false
-        audio_weight: 4.0
+        audio_weight: 1.5
         audio_topk: 10
         audio_temperature: 0.5
         acoustic_topk: 10
         acoustic_temperature: 0.5
-        duration_weight: 1.0
+        duration_weight: 1.5
         duration_topk: 2
         duration_temperature: 0.5
         silence_pad_start: null

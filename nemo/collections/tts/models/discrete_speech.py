@@ -253,7 +253,7 @@ class DiscreteSpeechModel(ModelPT):
                     durs.append(dur)
 
             # Include EOS duration
-            #durs.append(1)
+            # durs.append(1)
             eos_dur = text_len[i] - sum(durs)
             durs.append(eos_dur)
 
@@ -812,12 +812,12 @@ class DiscreteSpeechModel(ModelPT):
         context_tokens,
         context_len,
         frames_per_iter=1,
-        audio_weight=1.0,
+        audio_weight=1.5,
         audio_topk=None,
         audio_temperature=1.0,
         acoustic_topk=None,
         acoustic_temperature=1.0,
-        duration_weight=1.0,
+        duration_weight=1.5,
         duration_topk=None,
         duration_temperature=1.0,
         speaking_rate=None,
