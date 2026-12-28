@@ -4,7 +4,7 @@
 
 name: DiscreteSpeech
 
-batch_size: 550
+batch_size: 500
 
 max_epochs: ???
 
@@ -165,12 +165,12 @@ model:
         audio_codec_path: ${audio_codec_path}
         log_audio: true
         log_alignment: false
-        audio_weight: 1.5
+        audio_weight: 2.0
         audio_topk: 10
         audio_temperature: 0.5
         acoustic_topk: 10
         acoustic_temperature: 0.5
-        duration_weight: 1.5
+        duration_weight: 2.0
         duration_topk: 2
         duration_temperature: 0.5
         silence_pad_start: null
@@ -239,7 +239,7 @@ model:
     codebook_dim: ${codebook_dim}
     parallel_transformer:
       _target_: nemo.collections.tts.modules.transformer_2501.Transformer
-      n_layers: 6
+      n_layers: 8
       d_model: ${audio_hidden_dim}
       d_ffn: ${audio_filters}
       sa_n_heads: 8
@@ -280,7 +280,7 @@ model:
     num_duration: ${num_duration}
     parallel_transformer:
       _target_: nemo.collections.tts.modules.transformer_2501.Transformer
-      n_layers: 8
+      n_layers: 6
       d_model: ${duration_hidden_dim}
       d_ffn: ${duration_filters}
       sa_n_heads: 8

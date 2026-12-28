@@ -654,7 +654,7 @@ class DurationDecoder(NeuralModule):
         dur_len,
         speaking_rate,
         frames_per_iter,
-        infer_weight=1.5,
+        infer_weight=2.0,
         topk=None,
         temperature=None,
         silence_pad_start=None,
@@ -849,8 +849,8 @@ class AudioDecoder(NeuralModule):
 
         self.input_layer = torch.nn.Linear(input_dim, d_model)
         self.parallel_transformer = parallel_transformer
-        self.semantic_parallel_predict_layer = AudioPredictionLayer(
-            input_dim=d_model, num_codebooks=1, codebook_size=codebook_size
+        self.parallel_predict_layer = AudioPredictionLayer(
+            input_dim=d_model, num_codebooks=self.num_codebooks, codebook_size=codebook_size
         )
 
         self.audio_input_layer = AudioInputLayer(
@@ -884,11 +884,11 @@ class AudioDecoder(NeuralModule):
         hidden_state = self.input_layer(hidden_state)
         hidden_state = hidden_state * audio_mask_3d
         hidden_state = self.parallel_transformer(x=hidden_state, x_mask=audio_mask)['output']
-        semantic_tokens_parallel, semantic_logits_parallel = self.semantic_parallel_predict_layer(
+        audio_tokens_parallel, audio_logits_parallel = self.parallel_predict_layer(
             hidden_state=hidden_state, audio_mask=audio_mask, topk=None, temperature=None
         )
 
-        return semantic_tokens_parallel, semantic_logits_parallel, hidden_state
+        return audio_tokens_parallel, audio_logits_parallel, hidden_state
 
     def _forward_semantic(self, hidden_state, audio_len, audio_codes, topk=None, temperature=None, cond_mask=None):
         audio_mask = get_mask_from_lengths(audio_len)
@@ -935,20 +935,30 @@ class AudioDecoder(NeuralModule):
         cond_mask=None,
         topk=None,
         temperature=1.0,
+        logits_parallel=None,
+        infer_weight=2.0,
     ):
         audio_token_list = []
         input_codes = semantic_codes
         for i, acoustic_layer in enumerate(self.acoustic_layers):
             cond_input = i in cond_layers
-            hidden_state, audio_tokens_i, _ = acoustic_layer(
+            hidden_state, audio_tokens_i, acoustic_logits_i = acoustic_layer(
                 hidden_state=hidden_state,
                 audio_codes=input_codes,
                 audio_len=audio_len,
                 condition_input=cond_input,
                 cond_mask=cond_mask,
-                topk=topk,
+                topk=topk if logits_parallel is None else None,
                 temperature=temperature,
             )
+            if logits_parallel is not None:
+                logits = acoustic_logits_i + infer_weight * logits_parallel[:, i : i + 1]
+                if topk is None:
+                    audio_tokens_i = logits.max(dim=2).indices
+                else:
+                    logits = rearrange(logits, 'B C W T -> B T C W')
+                    audio_tokens_i = sample_tokens(logits=logits, topk=topk, temperature=temperature)
+                    audio_tokens_i = rearrange(audio_tokens_i, 'B T C -> B C T')
             audio_token_list.append(audio_tokens_i)
 
             audio_tokens_rearrange_i = rearrange(audio_tokens_i, 'B C T -> C B T')
@@ -971,8 +981,8 @@ class AudioDecoder(NeuralModule):
     @property
     def output_types(self):
         return {
-            "semantic_tokens_parallel": NeuralType(('B', 'C', 'T_audio'), TokenIndex()),
-            "semantic_logits_parallel": NeuralType(('B', 'C', 'W', 'T_audio'), LogitsType()),
+            "audio_tokens_parallel": NeuralType(('B', 'C', 'T_audio'), TokenIndex()),
+            "audio_logits_parallel": NeuralType(('B', 'C', 'W', 'T_audio'), LogitsType()),
             "semantic_tokens": NeuralType(('B', 'C', 'T_audio'), TokenIndex()),
             "semantic_logits": NeuralType(('B', 'C', 'W', 'T_audio'), LogitsType()),
             "acoustic_tokens": NeuralType(('B', 'C', 'T_audio'), TokenIndex()),
@@ -981,8 +991,9 @@ class AudioDecoder(NeuralModule):
 
     @typecheck()
     def forward(self, hidden_state, audio_len, audio_codes):
-        semantic_tokens_parallel, semantic_logits_parallel, hidden_state = self._forward_parallel(
-            hidden_state=hidden_state, audio_len=audio_len,
+        audio_tokens_parallel, audio_logits_parallel, hidden_state = self._forward_parallel(
+            hidden_state=hidden_state,
+            audio_len=audio_len,
         )
         semantic_tokens, semantic_logits, hidden_state = self._forward_semantic(
             hidden_state=hidden_state, audio_len=audio_len, audio_codes=audio_codes,
@@ -991,8 +1002,14 @@ class AudioDecoder(NeuralModule):
             hidden_state=hidden_state, audio_len=audio_len, audio_codes=audio_codes,
         )
 
-        return (semantic_tokens_parallel, semantic_logits_parallel, semantic_tokens, semantic_logits,
-                acoustic_tokens, acoustic_logits)
+        return (
+            audio_tokens_parallel,
+            audio_logits_parallel,
+            semantic_tokens,
+            semantic_logits,
+            acoustic_tokens,
+            acoustic_logits,
+        )
 
     def infer(
         self,
@@ -1000,7 +1017,7 @@ class AudioDecoder(NeuralModule):
         audio_len,
         frames_per_iter,
         vector_quantizer,
-        infer_weight=1.5,
+        infer_weight=2.0,
         topk=None,
         temperature=None,
         cond_layers=None,
@@ -1054,7 +1071,7 @@ class AudioDecoder(NeuralModule):
                 cond_mask=audio_cond_mask_i,
             )
             logits_i = rearrange(logits_i, 'B C W T -> B T C W')
-            logits = logits_i + infer_weight * logits_parallel[:, :len_i]
+            logits = logits_i + infer_weight * logits_parallel[:, :len_i, :1]
 
             if topk is None:
                 semantic_tokens_i = logits.max(dim=3).indices
@@ -1075,6 +1092,8 @@ class AudioDecoder(NeuralModule):
                 hidden_state=hidden_state_i,
                 audio_len=audio_len_i,
                 semantic_codes=semantic_codes_i,
+                logits_parallel=rearrange(logits_parallel[:, :len_i, 1:], 'B T C W -> B C W T'),
+                infer_weight=infer_weight,
                 vector_quantizer=vector_quantizer,
                 cond_layers=cond_layers,
                 cond_mask=audio_cond_mask_i,

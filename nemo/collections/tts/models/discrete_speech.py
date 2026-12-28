@@ -93,6 +93,9 @@ class DiscreteSpeechModel(ModelPT):
         self.text_down_sample_rate = cfg.get("text_down_sample_rate", 1)
         self.space_dur = cfg.get("space_dur", 1)
 
+        self.val_audio_weight = cfg.get("val_audio_weight", 2.0)
+        self.val_duration_weight = cfg.get("val_duration_weight", 2.0)
+
         # Encoder, decoder definitions
         self.text_encoder = instantiate(
             cfg.text_encoder,
@@ -162,6 +165,10 @@ class DiscreteSpeechModel(ModelPT):
         audio_label_smoothing = cfg.get("audio_label_smoothing", 0.0)
         self.semantic_token_loss_fn = AudioTokenLoss(
             num_codebooks=self.semantic_codebook_num, label_smoothing=audio_label_smoothing
+        )
+        self.audio_token_loss_fn = AudioTokenLoss(
+            num_codebooks=self.semantic_codebook_num + self.acoustic_codebook_num,
+            label_smoothing=audio_label_smoothing,
         )
         self.acoustic_token_loss_fn = AudioTokenLoss(
             num_codebooks=self.acoustic_codebook_num, label_smoothing=audio_label_smoothing
@@ -313,15 +320,15 @@ class DiscreteSpeechModel(ModelPT):
         output_types={
             "semantic_tokens_pred": NeuralType(('B', 'C', 'T_audio'), TokenIndex()),
             "semantic_logits": NeuralType(('B', 'C', 'W', 'T_audio'), LogitsType()),
-            "semantic_tokens_pred_pre": NeuralType(('B', 'C', 'T_audio'), TokenIndex()),
-            "semantic_logits_pre": NeuralType(('B', 'C', 'W', 'T_audio'), LogitsType()),
+            "audio_tokens_pred_pre": NeuralType(('B', 'C', 'T_audio'), TokenIndex()),
+            "audio_parallel_logits": NeuralType(('B', 'C', 'W', 'T_audio'), LogitsType()),
             "acoustic_tokens_pred": NeuralType(('B', 'C', 'T_audio'), TokenIndex()),
             "acoustic_logits": NeuralType(('B', 'C', 'W', 'T_audio'), LogitsType()),
             "dur_indices": NeuralType(('B', 'T_text'), TokenIndex()),
             "dur_indices_pred": NeuralType(('B', 'T_text'), TokenIndex()),
             "dur_logits": NeuralType(('B', 'D', 'T_text'), LogitsType()),
             "dur_indices_pred_pre": NeuralType(('B', 'T_text'), TokenIndex()),
-            "dur_logits_pre": NeuralType(('B', 'D', 'T_text'), LogitsType()),
+            "dur_parallel_logits": NeuralType(('B', 'D', 'T_text'), LogitsType()),
             "speaking_rate_indices": NeuralType(tuple('B'), TokenIndex()),
             "speaking_rate_indices_pred": NeuralType(tuple('B'), TokenIndex()),
             "speaking_rate_logits": NeuralType(('B', 'C'), LogitsType()),
@@ -380,7 +387,7 @@ class DiscreteSpeechModel(ModelPT):
         # [batch_size, text_len, hidden_dim]
         text_enc, dur_len, _ = self.text_encoder(text=text, text_len=text_len, context_emb=context_emb, llm_emb=llm_emb)
 
-        dur_indices_pred, dur_logits, dur_indices_pred_pre, dur_logits_pre = self.duration_decoder(
+        dur_indices_pred, dur_logits, dur_indices_pred_pre, dur_parallel_logits = self.duration_decoder(
             inputs=text_enc,
             dur_len=dur_len,
             dur_indices=dur_indices,
@@ -389,7 +396,14 @@ class DiscreteSpeechModel(ModelPT):
 
         text_enc_repeated, _ = regulate_len(durs, text_enc, pace=1.0)
         audio_codes_sample = rearrange(audio_codes, 'B C T -> B T C')
-        semantic_tokens_pred_pre, semantic_logits_pre, semantic_tokens_pred, semantic_logits, acoustic_tokens_pred, acoustic_logits = self.decoder(
+        (
+            audio_tokens_pred_pre,
+            audio_parallel_logits,
+            semantic_tokens_pred,
+            semantic_logits,
+            acoustic_tokens_pred,
+            acoustic_logits,
+        ) = self.decoder(
             hidden_state=text_enc_repeated,
             audio_len=audio_len,
             audio_codes=audio_codes_sample,
@@ -398,15 +412,15 @@ class DiscreteSpeechModel(ModelPT):
         return (
             semantic_tokens_pred,
             semantic_logits,
-            semantic_tokens_pred_pre,
-            semantic_logits_pre,
+            audio_tokens_pred_pre,
+            audio_parallel_logits,
             acoustic_tokens_pred,
             acoustic_logits,
             dur_indices,
             dur_indices_pred,
             dur_logits,
             dur_indices_pred_pre,
-            dur_logits_pre,
+            dur_parallel_logits,
             speaking_rate_indices,
             speaking_rate_indices_pred,
             speaking_rate_logits,
@@ -437,14 +451,14 @@ class DiscreteSpeechModel(ModelPT):
             _,
             semantic_logits,
             _,
-            semantic_logits_pre,
+            audio_parallel_logits,
             _,
             acoustic_logits,
             dur_indices,
             _,
             dur_logits,
             _,
-            dur_logits_pre,
+            dur_parallel_logits,
             speaking_rate_indices,
             _,
             speaking_rate_logits,
@@ -474,10 +488,10 @@ class DiscreteSpeechModel(ModelPT):
         )
         train_semantic_token_loss = self.audio_token_loss_scale * semantic_token_loss
 
-        semantic_token_loss_pre = self.semantic_token_loss_fn(
-            logits=semantic_logits_pre, target_tokens=semantic_tokens, mask=audio_mask
+        audio_token_parallel_loss = self.audio_token_loss_fn(
+            logits=audio_parallel_logits, target_tokens=audio_tokens, mask=audio_mask
         )
-        train_semantic_token_loss_pre = self.audio_token_loss_scale * semantic_token_loss_pre
+        train_audio_token_parallel_loss = self.audio_token_loss_scale * audio_token_parallel_loss
 
         acoustic_token_loss = self.acoustic_token_loss_fn(
             logits=acoustic_logits, target_tokens=acoustic_tokens, mask=audio_mask
@@ -489,8 +503,10 @@ class DiscreteSpeechModel(ModelPT):
         duration_loss = self.duration_loss_fn(logits=dur_logits, target_index=dur_indices.detach(), mask=text_mask)
         train_dur_loss = self.duration_loss_scale * duration_loss
 
-        duration_loss_pre = self.duration_loss_fn(logits=dur_logits_pre, target_index=dur_indices.detach(), mask=text_mask)
-        train_dur_loss_pre = self.duration_loss_scale * duration_loss_pre
+        duration_parallel_loss = self.duration_loss_fn(
+            logits=dur_parallel_logits, target_index=dur_indices.detach(), mask=text_mask
+        )
+        train_dur_parallel_loss = self.duration_loss_scale * duration_parallel_loss
 
         speaking_rate_loss = self.speaking_rate_loss_fn(
             logits=speaking_rate_logits, target_index=speaking_rate_indices.detach()
@@ -514,10 +530,10 @@ class DiscreteSpeechModel(ModelPT):
 
         loss = (
             train_semantic_token_loss
-            + train_semantic_token_loss_pre
+            + train_audio_token_parallel_loss
             + train_acoustic_token_loss
             + train_dur_loss
-            + train_dur_loss_pre
+            + train_dur_parallel_loss
             + train_speaking_rate_loss
         )
 
@@ -526,10 +542,10 @@ class DiscreteSpeechModel(ModelPT):
 
         metrics = {
             "t_semantic_token_loss": semantic_token_loss,
-            "t_semantic_token_loss_pre": semantic_token_loss_pre,
+            "t_audio_token_parallel_loss": audio_token_parallel_loss,
             "t_acoustic_token_loss": acoustic_token_loss,
             "t_duration_loss": duration_loss,
-            "t_duration_loss_pre": duration_loss_pre,
+            "t_duration_parallel_loss": duration_parallel_loss,
             "t_speaking_rate_loss": speaking_rate_loss,
             "t_ctc_loss": ctc_loss,
             "t_bin_loss": bin_loss,
@@ -552,17 +568,17 @@ class DiscreteSpeechModel(ModelPT):
         context_ssim = torch.ones(size=text_len.shape, device=text_len.device, dtype=torch.float32)
 
         (
-            semantic_tokens_pred,
+            _,
             semantic_logits,
-            semantic_tokens_pred_pre,
-            semantic_logits_pre,
-            acoustic_tokens_pred,
+            _,
+            audio_parallel_logits,
+            _,
             acoustic_logits,
             dur_indices,
-            dur_indices_pred,
+            _,
             dur_logits,
-            dur_indices_pred_pre,
-            dur_logits_pre,
+            _,
+            dur_parallel_logits,
             speaking_rate_indices,
             speaking_rate_indices_pred,
             speaking_rate_logits,
@@ -589,42 +605,42 @@ class DiscreteSpeechModel(ModelPT):
         semantic_token_loss = self.semantic_token_loss_fn(
             logits=semantic_logits, target_tokens=semantic_tokens, mask=audio_mask
         )
-        semantic_token_correct = (semantic_tokens == semantic_tokens_pred) * rearrange(
-            audio_mask, 'B T -> B 1 T'
-        )
-        semantic_token_accuracy = (
-            semantic_token_correct.sum() / audio_len.sum() / self.semantic_codebook_num
+
+        audio_token_parallel_loss = self.audio_token_loss_fn(
+            logits=audio_parallel_logits, target_tokens=audio_tokens, mask=audio_mask
         )
 
-        semantic_token_loss_pre = self.semantic_token_loss_fn(
-            logits=semantic_logits_pre, target_tokens=semantic_tokens, mask=audio_mask
+        audio_logits = (
+            torch.cat([semantic_logits, acoustic_logits], dim=1) + self.val_audio_weight * audio_parallel_logits
         )
-        semantic_token_correct_pre = (semantic_tokens == semantic_tokens_pred_pre) * rearrange(
-            audio_mask, 'B T -> B 1 T'
-        )
-        semantic_token_accuracy_pre = (
-            semantic_token_correct_pre.sum() / audio_len.sum() / self.semantic_codebook_num
+        audio_token_weighted_loss = self.audio_token_loss_fn(logits=audio_logits, target_tokens=audio_tokens, mask=audio_mask)
+        audio_tokens_pred = audio_logits.argmax(dim=2)
+        audio_token_correct = (audio_tokens == audio_tokens_pred) * rearrange(audio_mask, 'B T -> B 1 T')
+        audio_token_accuracy = (
+            audio_token_correct.sum() / audio_len.sum() / (self.semantic_codebook_num + self.acoustic_codebook_num)
         )
 
         acoustic_token_loss = self.acoustic_token_loss_fn(
             logits=acoustic_logits, target_tokens=acoustic_tokens, mask=audio_mask
         )
-        acoustic_token_correct = (acoustic_tokens == acoustic_tokens_pred) * rearrange(
-            audio_mask, 'B T -> B 1 T'
-        )
-        acoustic_token_accuracy = (
-            acoustic_token_correct.sum() / audio_len.sum() / self.acoustic_codebook_num
-        )
 
         text_mask = get_mask_from_lengths(text_len)
 
         duration_loss = self.duration_loss_fn(logits=dur_logits, target_index=dur_indices, mask=text_mask)
+
+        duration_parallel_loss = self.duration_loss_fn(
+            logits=dur_parallel_logits, target_index=dur_indices, mask=text_mask
+        )
+        dur_weighted_logits = dur_logits + self.val_duration_weight * dur_parallel_logits
+        duration_weighted_loss = self.duration_loss_fn(
+            logits=dur_weighted_logits,
+            target_index=dur_indices,
+            mask=text_mask,
+        )
+
+        dur_indices_pred = dur_weighted_logits.argmax(dim=1)
         dur_token_correct = (dur_indices == dur_indices_pred) * text_mask
         dur_token_accuracy = dur_token_correct.sum() / text_mask.sum()
-
-        duration_loss_pre = self.duration_loss_fn(logits=dur_logits_pre, target_index=dur_indices, mask=text_mask)
-        dur_token_correct_pre = (dur_indices == dur_indices_pred_pre) * text_mask
-        dur_token_accuracy_pre = dur_token_correct_pre.sum() / text_mask.sum()
 
         speaking_rate_loss = self.speaking_rate_loss_fn(
             logits=speaking_rate_logits, target_index=speaking_rate_indices
@@ -635,15 +651,14 @@ class DiscreteSpeechModel(ModelPT):
         metrics = {
             "val_loss": semantic_token_loss,
             "val_semantic_token_loss": semantic_token_loss,
-            "val_semantic_token_accuracy": semantic_token_accuracy,
-            "val_semantic_token_loss_pre": semantic_token_loss_pre,
-            "val_semantic_token_accuracy_pre": semantic_token_accuracy_pre,
             "val_acoustic_token_loss": acoustic_token_loss,
-            "val_acoustic_token_accuracy": acoustic_token_accuracy,
+            "val_audio_token_parallel_loss": audio_token_parallel_loss,
+            "val_audio_token_weighted_loss": audio_token_weighted_loss,
+            "val_audio_token_accuracy": audio_token_accuracy,
             "val_duration_loss": duration_loss,
+            "val_duration_parallel_loss": duration_parallel_loss,
+            "val_duration_weighted_loss": duration_weighted_loss,
             "val_dur_token_accuracy": dur_token_accuracy,
-            "val_duration_loss_pre": duration_loss_pre,
-            "val_dur_token_accuracy_pre": dur_token_accuracy_pre,
             "val_speaking_rate_loss": speaking_rate_loss,
             "val_speaking_rate_accuracy": speaking_rate_accuracy,
         }
@@ -651,14 +666,16 @@ class DiscreteSpeechModel(ModelPT):
         dataset_loss_map = defaultdict(list)
         dataset_names = batch_dict.get("dataset_names")
         for i, dataset_name in enumerate(dataset_names):
-            semantic_token_loss_pre = self.semantic_token_loss_fn(
-                logits=semantic_logits_pre[i:i+1], target_tokens=semantic_tokens[i:i+1], mask=audio_mask[i:i+1]
+            audio_token_weighted_loss = self.audio_token_loss_fn(
+                logits=audio_logits[i : i + 1],
+                target_tokens=audio_tokens[i : i + 1],
+                mask=audio_mask[i : i + 1],
             )
-            semantic_token_loss_pre = semantic_token_loss_pre.cpu().item()
-            dataset_loss_map[dataset_name].append(semantic_token_loss_pre)
+            audio_token_weighted_loss = audio_token_weighted_loss.cpu().item()
+            dataset_loss_map[dataset_name].append(audio_token_weighted_loss)
 
         for dataset_name, loss_list in dataset_loss_map.items():
-            metric_name = f"val_semantic_token_loss_pre_{dataset_name}"
+            metric_name = f"val_audio_token_weighted_loss_{dataset_name}"
             metric_loss = np.mean(loss_list)
             metrics[metric_name] = metric_loss
 
@@ -812,12 +829,12 @@ class DiscreteSpeechModel(ModelPT):
         context_tokens,
         context_len,
         frames_per_iter=1,
-        audio_weight=1.5,
+        audio_weight=2.0,
         audio_topk=None,
         audio_temperature=1.0,
         acoustic_topk=None,
         acoustic_temperature=1.0,
-        duration_weight=1.5,
+        duration_weight=2.0,
         duration_topk=None,
         duration_temperature=1.0,
         speaking_rate=None,
